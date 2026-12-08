@@ -2,6 +2,7 @@ package io.github.ugaikit.bertscore
 
 import ai.djl.Device
 import ai.djl.engine.Engine
+import ai.djl.huggingface.tokenizers.Encoding
 import ai.djl.huggingface.tokenizers.HuggingFaceTokenizer
 import ai.djl.ndarray.NDArray
 import ai.djl.ndarray.NDList
@@ -13,6 +14,7 @@ import ai.djl.translate.TranslatorContext
 import io.github.oshai.kotlinlogging.KotlinLogging
 
 private const val EPSILON = 1e-9
+private const val ENCODING_KEY = "encoding"
 
 /**
  * Data class representing the BERTScore metrics.
@@ -61,6 +63,10 @@ class BertScore {
         ref: String,
         cand: String,
     ): Score {
+        if (ref.isBlank() || cand.isBlank()) {
+            return Score(0f, 0f, 0f)
+        }
+
         val device = requireGpuDevice()
         NDManager.newBaseManager(device).use { manager ->
             val translator = BertScoreTranslator(modelName, manager)
@@ -68,7 +74,7 @@ class BertScore {
             val criteria =
                 Criteria
                     .builder()
-                    .setTypes<String, NDArray>(String::class.java, NDArray::class.java)
+                    .setTypes(String::class.java, TokenEmbeddings::class.java)
                     .optModelUrls("djl://ai.djl.huggingface.pytorch/" + modelName)
                     .optEngine("PyTorch")
                     .optDevice(device)
@@ -78,9 +84,14 @@ class BertScore {
             criteria.loadModel().use { model ->
                 model.newPredictor().use { predictor ->
 
-                    // 2. Get embeddings
-                    val refEmbeds: NDArray = predictor.predict(ref)!! // [num_tokens, hidden_size]
-                    val candEmbeds: NDArray = predictor.predict(cand)!! // [num_tokens, hidden_size]
+                    val reference = predictor.predict(ref.trim())
+                    val candidate = predictor.predict(cand.trim())
+                    if (reference.weights == null || candidate.weights == null) {
+                        return Score(0f, 0f, 0f)
+                    }
+
+                    val refEmbeds = reference.values
+                    val candEmbeds = candidate.values
 
                     logger.info { "Ref Embeds Shape: ${refEmbeds.shape}" }
                     logger.info { "Cand Embeds Shape: ${candEmbeds.shape}" }
@@ -94,11 +105,21 @@ class BertScore {
                     // Similarity matrix between all tokens [cand_tokens, ref_tokens]
                     val simMatrix = candNorm.matMul(refNorm.transpose())
 
-                    // 4. Greedy Matching (take max along each axis)
-                    val recall = simMatrix.max(intArrayOf(1)).mean().getFloat() // Closest candidate token for each reference token
-                    val precision = simMatrix.max(intArrayOf(0)).mean().getFloat() // Closest reference token for each candidate token
+                    // Sentence boundary tokens can match, but have zero weight in the averages.
+                    val precision =
+                        simMatrix
+                            .max(intArrayOf(1))
+                            .mul(candidate.weights)
+                            .sum()
+                            .getFloat()
+                    val recall =
+                        simMatrix
+                            .max(intArrayOf(0))
+                            .mul(reference.weights)
+                            .sum()
+                            .getFloat()
                     val f1 = 2 * (precision * recall) / (precision + recall)
-                    return Score(recall, precision, f1)
+                    return Score(precision, recall, if (f1.isNaN()) 0f else f1)
                 }
             }
         }
@@ -114,6 +135,11 @@ class BertScore {
     }
 }
 
+internal data class TokenEmbeddings(
+    val values: NDArray,
+    val weights: NDArray?,
+)
+
 /**
  * Translator implementation for converting input strings into model-ready tensors and extracting embeddings.
  *
@@ -125,7 +151,7 @@ class BertScore {
 internal class BertScoreTranslator(
     private val modelName: String?,
     private val manager: NDManager,
-) : Translator<String, NDArray> {
+) : Translator<String, TokenEmbeddings> {
     private val logger = KotlinLogging.logger {}
 
     /**
@@ -156,6 +182,7 @@ internal class BertScoreTranslator(
     ): NDList {
         // Tokenize text and get IDs
         val encoding = tokenizer!!.encode(input)
+        ctx.setAttachment(ENCODING_KEY, encoding)
         val manager = ctx.getNDManager()
 
         // Build inputs required for the model (BERT-like models usually need input_ids and attention_mask)
@@ -170,16 +197,16 @@ internal class BertScoreTranslator(
      *
      * If multiple outputs are present, selects the first rank-2 tensor ([sequence_length, hidden_size]).
      * If not found, falls back to the first element and logs a warning.
-     * The returned NDArray is attached to the parent manager to prevent premature resource release.
+     * The embeddings and weights are managed by the caller.
      *
-     * @param ctx The [TranslatorContext] for the current inference (nullable).
+     * @param ctx The [TranslatorContext] for the current inference.
      * @param list The [NDList] output from the model.
-     * @return [NDArray] containing token embeddings.
+     * @return Token embeddings and normalized weights, or null weights for an empty encoding.
      */
     override fun processOutput(
-        ctx: TranslatorContext?,
+        ctx: TranslatorContext,
         list: NDList,
-    ): NDArray {
+    ): TokenEmbeddings {
         // Extract 'last_hidden_state' (usually the first element) from model output
         // Shape: [batch, sequence_length, hidden_size]
         // If Batchifier.STACK is enabled, this should already be [sequence_length, hidden_size]
@@ -200,11 +227,18 @@ internal class BertScoreTranslator(
             targetOutput = list.get(0)
         }
 
-        val result = targetOutput
-        // Attach to the caller's Manager to prevent resource release
-        // Here, attach to the manager managed by the Main function
-        result.attach(manager.parentManager)
-        return result
+        targetOutput.attach(manager)
+
+        val encoding = ctx.getAttachment(ENCODING_KEY) as Encoding
+        val tokens = encoding.getTokens()
+        val mask = encoding.getAttentionMask()
+        val weights =
+            FloatArray(tokens.size) { index ->
+                if (mask[index] != 0L && tokens[index] != "<s>" && tokens[index] != "</s>") 1f else 0f
+            }
+        val tokenCount = weights.sum()
+        val normalizedWeights = if (tokenCount == 0f) null else manager.create(weights).div(tokenCount)
+        return TokenEmbeddings(targetOutput, normalizedWeights)
     }
 
     /**

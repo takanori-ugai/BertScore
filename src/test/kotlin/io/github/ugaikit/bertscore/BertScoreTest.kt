@@ -6,6 +6,16 @@ import org.junit.jupiter.api.Test
 
 class BertScoreTest {
     @Test
+    fun testScoreWithEmptyInput() {
+        val bertScore = BertScore()
+        val zero = Score(0f, 0f, 0f)
+
+        assertEquals(zero, bertScore.score("", ""))
+        assertEquals(zero, bertScore.score("cat", ""))
+        assertEquals(zero, bertScore.score(" \t\n", "cat"))
+    }
+
+    @Test
     fun testScoreExactMatch() {
         val bertScore = BertScore()
         val text = "This is a test sentence."
@@ -28,12 +38,10 @@ class BertScoreTest {
 
         println("Precision: ${score.precision}, Recall: ${score.recall}, F1: ${score.f1}")
 
-        // These sentences are similar, so scores should be relatively high but not 1.0
-        assertTrue(score.precision > 0.8f, "Precision should be reasonably high")
-        assertTrue(score.recall > 0.8f, "Recall should be reasonably high")
-        assertTrue(score.f1 > 0.8f, "F1 should be reasonably high")
-
-        assertTrue(score.precision < 1.0f, "Precision should not be 1.0 for different sentences")
+        // With MiniLM, boundary tokens have zero weight on both sides.
+        assertEquals(0.89674f, score.precision, 0.0001f)
+        assertEquals(0.89714f, score.recall, 0.0001f)
+        assertEquals(0.89694f, score.f1, 0.0001f)
     }
 
     @Test
